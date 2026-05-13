@@ -221,13 +221,55 @@ const txTimestampsByAccount = new Map();
 // Starts with safe default. Auto-lowers when server rejects, auto-probes up over time.
 const HOURLY_TX_WINDOW_MS = 60 * 60 * 1000;
 const HOURLY_TX_BUFFER_MS = 30 * 1000;
-const ADAPTIVE_HOURLY_DEFAULT = 10;     // Starting safe guess
+const ADAPTIVE_HOURLY_DEFAULT = 5;      // 5 TX per hour, reset at minute :01
 const ADAPTIVE_HOURLY_MIN = 3;          // Never guess below 3/hr
 const ADAPTIVE_HOURLY_MAX = 50;         // Never guess above 50/hr
 let HOURLY_MAX_TX_PER_ACCOUNT = ADAPTIVE_HOURLY_DEFAULT;
 let hourlyCapSource = "default";        // "default" | "server" | "config"
 let lastServerCapLearnedAt = 0;         // Timestamp of last 400-based learning
 const ADAPTIVE_PROBE_INTERVAL_MS = 3 * 60 * 60 * 1000; // Try +1 every 3 hours
+
+// ============================================================================
+// FIXED HOURLY BOUNDARY RESET AT MINUTE :01
+// ============================================================================
+// Instead of a sliding 60-minute window, TX counts reset at the start of each
+// hour at minute :01 (e.g., 10:01, 11:01, 12:01, ...).
+// This means all accounts get a fresh 5 TX allowance every hour at :01.
+// ============================================================================
+
+/**
+ * Get the timestamp (ms) of the current hourly boundary start (minute :01).
+ * If current time is before :01 of this hour, the boundary is :01 of the previous hour.
+ * Example: at 10:45 → boundary is 10:01; at 10:00 → boundary is 09:01.
+ */
+function getHourlyBoundaryStart(nowMs) {
+  const d = new Date(nowMs || Date.now());
+  const minute = d.getMinutes();
+  if (minute >= 1) {
+    // Current boundary is :01 of this hour
+    return new Date(d.getFullYear(), d.getMonth(), d.getDate(), d.getHours(), 1, 0, 0).getTime();
+  } else {
+    // Before :01, so boundary is :01 of previous hour
+    const prev = new Date(d.getFullYear(), d.getMonth(), d.getDate(), d.getHours() - 1, 1, 0, 0);
+    return prev.getTime();
+  }
+}
+
+/**
+ * Get the timestamp (ms) of the next hourly boundary reset (next :01 mark).
+ * This is when all TX counts will reset.
+ */
+function getNextHourlyBoundary(nowMs) {
+  const d = new Date(nowMs || Date.now());
+  const minute = d.getMinutes();
+  if (minute >= 1) {
+    // Next boundary is :01 of the next hour
+    return new Date(d.getFullYear(), d.getMonth(), d.getDate(), d.getHours() + 1, 1, 0, 0).getTime();
+  } else {
+    // Before :01, so next boundary is :01 of this hour
+    return new Date(d.getFullYear(), d.getMonth(), d.getDate(), d.getHours(), 1, 0, 0).getTime();
+  }
+}
 
 function setHourlyMaxTx(value) {
   const n = clampToNonNegativeInt(value, 0);
@@ -305,7 +347,7 @@ function recordTxTimestamp(accountName) {
   const nowMs = Date.now();
   const list = txTimestampsByAccount.get(name) || [];
   list.push(nowMs);
-  const cutoff = nowMs - HOURLY_TX_WINDOW_MS;
+  const cutoff = getHourlyBoundaryStart(nowMs);
   while (list.length > 0 && list[0] < cutoff) {
     list.shift();
   }
@@ -315,7 +357,7 @@ function recordTxTimestamp(accountName) {
 
 function getHourlyTxCount(accountName) {
   const list = txTimestampsByAccount.get(String(accountName || "").trim()) || [];
-  const cutoff = Date.now() - HOURLY_TX_WINDOW_MS;
+  const cutoff = getHourlyBoundaryStart(Date.now());
   while (list.length > 0 && list[0] < cutoff) {
     list.shift();
   }
@@ -325,14 +367,15 @@ function getHourlyTxCount(accountName) {
 function getHourlyResetWaitMs(accountName) {
   const name = String(accountName || "").trim();
   const list = txTimestampsByAccount.get(name) || [];
-  const cutoff = Date.now() - HOURLY_TX_WINDOW_MS;
+  const cutoff = getHourlyBoundaryStart(Date.now());
   while (list.length > 0 && list[0] < cutoff) {
     list.shift();
   }
   if (list.length < HOURLY_MAX_TX_PER_ACCOUNT) return 0;
-  // Per-account hard cooldown: setelah hit cap, wajib tunggu penuh 1 jam dihitung dari TX pertama akun ini.
-  const firstTx = list[0];
-  const waitMs = firstTx + HOURLY_TX_WINDOW_MS + HOURLY_TX_BUFFER_MS - Date.now();
+  // Fixed boundary reset: wait until the next :01 mark
+  const nowMs = Date.now();
+  const nextBoundary = getNextHourlyBoundary(nowMs);
+  const waitMs = nextBoundary - nowMs + HOURLY_TX_BUFFER_MS;
   return Math.max(0, waitMs);
 }
 
