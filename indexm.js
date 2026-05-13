@@ -221,10 +221,12 @@ const txTimestampsByAccount = new Map();
 // Starts with safe default. Auto-lowers when server rejects, auto-probes up over time.
 const HOURLY_TX_WINDOW_MS = 60 * 60 * 1000;
 const HOURLY_TX_BUFFER_MS = 30 * 1000;
-const ADAPTIVE_HOURLY_DEFAULT = 10;     // Starting safe guess
+const ADAPTIVE_HOURLY_DEFAULT = 5;      // Fixed 5 TX per hour
 const ADAPTIVE_HOURLY_MIN = 3;          // Never guess below 3/hr
 const ADAPTIVE_HOURLY_MAX = 50;         // Never guess above 50/hr
 let HOURLY_MAX_TX_PER_ACCOUNT = ADAPTIVE_HOURLY_DEFAULT;
+// Clock-based reset: all TX counts reset at minute :01 of every hour
+const HOURLY_RESET_MINUTE = 1;
 let hourlyCapSource = "default";        // "default" | "server" | "config"
 let lastServerCapLearnedAt = 0;         // Timestamp of last 400-based learning
 const ADAPTIVE_PROBE_INTERVAL_MS = 3 * 60 * 60 * 1000; // Try +1 every 3 hours
@@ -305,7 +307,7 @@ function recordTxTimestamp(accountName) {
   const nowMs = Date.now();
   const list = txTimestampsByAccount.get(name) || [];
   list.push(nowMs);
-  const cutoff = nowMs - HOURLY_TX_WINDOW_MS;
+  const cutoff = getCurrentHourlyWindowStart();
   while (list.length > 0 && list[0] < cutoff) {
     list.shift();
   }
@@ -313,9 +315,24 @@ function recordTxTimestamp(accountName) {
   lastTxTimestampByAccount.set(name, nowMs);
 }
 
+/**
+ * Get the start of the current hourly window (minute :01 of the current hour).
+ * If we haven't reached :01 yet this hour, use :01 of the previous hour.
+ */
+function getCurrentHourlyWindowStart() {
+  const now = new Date();
+  const windowStart = new Date(now);
+  windowStart.setMinutes(HOURLY_RESET_MINUTE, 0, 0);
+  if (now < windowStart) {
+    // Haven't reached :01 yet, use previous hour's :01
+    windowStart.setHours(windowStart.getHours() - 1);
+  }
+  return windowStart.getTime();
+}
+
 function getHourlyTxCount(accountName) {
   const list = txTimestampsByAccount.get(String(accountName || "").trim()) || [];
-  const cutoff = Date.now() - HOURLY_TX_WINDOW_MS;
+  const cutoff = getCurrentHourlyWindowStart();
   while (list.length > 0 && list[0] < cutoff) {
     list.shift();
   }
@@ -325,15 +342,19 @@ function getHourlyTxCount(accountName) {
 function getHourlyResetWaitMs(accountName) {
   const name = String(accountName || "").trim();
   const list = txTimestampsByAccount.get(name) || [];
-  const cutoff = Date.now() - HOURLY_TX_WINDOW_MS;
+  const cutoff = getCurrentHourlyWindowStart();
   while (list.length > 0 && list[0] < cutoff) {
     list.shift();
   }
   if (list.length < HOURLY_MAX_TX_PER_ACCOUNT) return 0;
-  // Per-account hard cooldown: setelah hit cap, wajib tunggu penuh 1 jam dihitung dari TX pertama akun ini.
-  const firstTx = list[0];
-  const waitMs = firstTx + HOURLY_TX_WINDOW_MS + HOURLY_TX_BUFFER_MS - Date.now();
-  return Math.max(0, waitMs);
+  // Wait until the next hour's :01 minute
+  const now = new Date();
+  const nextReset = new Date(now);
+  nextReset.setMinutes(HOURLY_RESET_MINUTE, 0, 0);
+  if (nextReset <= now) {
+    nextReset.setHours(nextReset.getHours() + 1);
+  }
+  return Math.max(0, nextReset.getTime() - Date.now());
 }
 
 // key: "sender=>recipient", value: timestamp (ms) of successful send
