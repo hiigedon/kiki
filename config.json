@@ -4,6 +4,7 @@
     "maxLoopTx": 10000000,
     "minDelayTxSeconds": 10,
     "maxDelayTxSeconds": 100,
+    "hourlyMaxTx": 5,
     "amount": {
       "min": "25",
       "max": "28",
