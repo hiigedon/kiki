@@ -221,9 +221,37 @@ const txTimestampsByAccount = new Map();
 // Starts with safe default. Auto-lowers when server rejects, auto-probes up over time.
 const HOURLY_TX_WINDOW_MS = 60 * 60 * 1000;
 const HOURLY_TX_BUFFER_MS = 30 * 1000;
-const ADAPTIVE_HOURLY_DEFAULT = 10;     // Starting safe guess
+const ADAPTIVE_HOURLY_DEFAULT = 5;      // Max 5 TX per fixed hourly window
 const ADAPTIVE_HOURLY_MIN = 3;          // Never guess below 3/hr
 const ADAPTIVE_HOURLY_MAX = 50;         // Never guess above 50/hr
+
+// ============================================================================
+// Fixed hourly window — starts at minute :01 of every hour (local time).
+// Example: 10:01–11:00, 11:01–12:00, 12:01–13:00.
+// When cap (default 5) is reached, bot waits until next hour's :01.
+// ============================================================================
+const HOURLY_WINDOW_START_MINUTE = 1; // Window boundary (minute :01)
+
+function getCurrentHourlyWindowStart(nowMs) {
+  const d = new Date(nowMs);
+  const thisHourBoundary = new Date(
+    d.getFullYear(),
+    d.getMonth(),
+    d.getDate(),
+    d.getHours(),
+    HOURLY_WINDOW_START_MINUTE,
+    0,
+    0
+  ).getTime();
+  // If we're past :01 of this hour, window started at this hour's :01.
+  // Otherwise (e.g. currently 10:00:30), window started at previous hour's :01.
+  if (nowMs >= thisHourBoundary) return thisHourBoundary;
+  return thisHourBoundary - HOURLY_TX_WINDOW_MS;
+}
+
+function getNextHourlyWindowStart(nowMs) {
+  return getCurrentHourlyWindowStart(nowMs) + HOURLY_TX_WINDOW_MS;
+}
 let HOURLY_MAX_TX_PER_ACCOUNT = ADAPTIVE_HOURLY_DEFAULT;
 let hourlyCapSource = "default";        // "default" | "server" | "config"
 let lastServerCapLearnedAt = 0;         // Timestamp of last 400-based learning
@@ -299,40 +327,43 @@ function maybeProbeHigherCap() {
   }
 }
 
+// Fixed-window hourly TX tracking.
+// Setiap TX yang sukses dihitung di window yang sedang aktif (dimulai menit :01).
+// Ketika counter sudah mencapai HOURLY_MAX_TX_PER_ACCOUNT (default 5),
+// akun menunggu sampai next window (menit :01 jam berikutnya) untuk TX lagi.
 function recordTxTimestamp(accountName) {
   const name = String(accountName || "").trim();
   if (!name) return;
   const nowMs = Date.now();
   const list = txTimestampsByAccount.get(name) || [];
   list.push(nowMs);
-  const cutoff = nowMs - HOURLY_TX_WINDOW_MS;
-  while (list.length > 0 && list[0] < cutoff) {
-    list.shift();
-  }
-  txTimestampsByAccount.set(name, list);
+  // Drop timestamps from previous fixed windows (keep only current window).
+  const windowStart = getCurrentHourlyWindowStart(nowMs);
+  const pruned = list.filter((t) => t >= windowStart);
+  txTimestampsByAccount.set(name, pruned);
   lastTxTimestampByAccount.set(name, nowMs);
 }
 
 function getHourlyTxCount(accountName) {
-  const list = txTimestampsByAccount.get(String(accountName || "").trim()) || [];
-  const cutoff = Date.now() - HOURLY_TX_WINDOW_MS;
-  while (list.length > 0 && list[0] < cutoff) {
-    list.shift();
+  const name = String(accountName || "").trim();
+  const list = txTimestampsByAccount.get(name) || [];
+  const windowStart = getCurrentHourlyWindowStart(Date.now());
+  const fresh = list.filter((t) => t >= windowStart);
+  if (fresh.length !== list.length) {
+    // Auto-prune older entries when window rolls over.
+    txTimestampsByAccount.set(name, fresh);
   }
-  return list.length;
+  return fresh.length;
 }
 
 function getHourlyResetWaitMs(accountName) {
-  const name = String(accountName || "").trim();
-  const list = txTimestampsByAccount.get(name) || [];
-  const cutoff = Date.now() - HOURLY_TX_WINDOW_MS;
-  while (list.length > 0 && list[0] < cutoff) {
-    list.shift();
-  }
-  if (list.length < HOURLY_MAX_TX_PER_ACCOUNT) return 0;
-  // Per-account hard cooldown: setelah hit cap, wajib tunggu penuh 1 jam dihitung dari TX pertama akun ini.
-  const firstTx = list[0];
-  const waitMs = firstTx + HOURLY_TX_WINDOW_MS + HOURLY_TX_BUFFER_MS - Date.now();
+  const count = getHourlyTxCount(accountName);
+  if (count < HOURLY_MAX_TX_PER_ACCOUNT) return 0;
+  // Cap reached in current window. Wait until the next window begins
+  // (minute :01 of the next hour) plus a small safety buffer.
+  const nowMs = Date.now();
+  const nextWindowStart = getNextHourlyWindowStart(nowMs);
+  const waitMs = (nextWindowStart + HOURLY_TX_BUFFER_MS) - nowMs;
   return Math.max(0, waitMs);
 }
 
